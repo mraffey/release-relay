@@ -16,14 +16,17 @@
  * it is sent to that repo's API calls only, this repo's own calls use the run's GITHUB_TOKEN).
  *  - look.yml: one look, then the next one started; each waits 3 minutes first (environment every-3-minutes);
  *  - restart.yml: GitHub's timer, twice an hour: starts the looks again if they stopped; a commit a month, as GitHub stops
- *    a public repo's timers after 60 days without one.
+ *    a public repo's timers after 60 days without one; and asks whether the token may still start the build: a start on
+ *    a branch that is not there, which GitHub answers 403 without the permission and 422 (no such branch) with it,
+ *    starting nothing either way (both tried on GitHub, 5 Dec 2026).
  * A look goes by GitHub's own records, nothing is kept between looks:
  *  - his newest cluster-render, its package uploaded, with no build of ours on main: our job started for it, unless a run
  *    of it began after his release; again 10 minutes after a run that ended without the build, a third time an hour after
  *    a second; then no more (GitHub emails the owner each failed run);
  *  - his newest waze-on-cluster released after our job's last run: the job started (it tries our size lift on it);
- *  - an issue opened in this repo (GitHub emails it) when the token is refused or runs out within 14 days, or when looks
- *    come less than 100 s apart (the wait timer not holding them): then the looks stop, and restart.yml starts them again;
+ *  - an issue opened in this repo (GitHub emails it) when the token is refused, may not start the build or runs out
+ *    within 14 days, or when looks come less than 100 s apart (the wait timer not holding them): then the looks stop, and
+ *    restart.yml starts them again;
  *  - this repo's runs over a day old deleted (a look every 3 minutes would leave about 480 a day).
  *
  *   node relay.js look       one look, then the next started (what look.yml runs)
@@ -44,6 +47,7 @@ const RETRY_MIN = [10, 60];                 // after a run that ended without th
 const WARN_DAYS = 14;                       // the token's end this close: an issue
 const ALIVE_DAYS = 30;                      // no commit for this long: restart.yml makes one
 const KEEP_H = 24;                          // this repo's runs kept
+const CHECK_REF = 'relay-permission-check'; // a branch the private repo does not have: may the token start the build?
 const now = () => Number(E.RELAY_NOW || Date.now());
 const PAUSE_MS = Number(E.RELAY_PAUSE_MS || 5000);
 const say = (s) => console.log(s);
@@ -51,6 +55,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const ISSUE = {
     refused: 'The relay\'s token was refused',
+    noStart: 'The relay\'s token may not start the build',
     ending: 'The relay\'s token runs out soon',
     fast: 'The looks came too fast and stopped',
     target: 'The relay\'s TARGET secret is not right'
@@ -122,14 +127,20 @@ function relay() {
     if (T) [T.repo, T.wf, T.dir].forEach((s) => say('::add-mask::' + s));
     let issues = null;
     const self = (method, path, body) => api(method, '/repos/' + SELF + path, G, body);
-    const theirs = async (method, path, body, what) => {
+    /** a call to the private repo with its token, and what it showed of the token: o.found / o.refused (reading),
+     *  o.start (starting the build: true, or the status that refused it), o.tokenEnd */
+    const call = async (method, path, body) => {
         const r = await api(method, '/repos/' + T.repo + path, R, body);
         const end = tokenEnd(r.headers['github-authentication-token-expiration']);
         if (end !== null) o.tokenEnd = end;
-        if (r.status === 401 || r.status === 403 || (r.status === 404 && !o.found)) o.refused = r.status;      // a token that cannot see a private repo gets 404
+        if (/\/dispatches$/.test(path)) {
+            if (r.status === 401 || r.status === 403) o.start = r.status;
+            else if ((r.status >= 200 && r.status < 300) || r.status === 422) o.start = true;      // 422: allowed, the branch not there
+        } else if (r.status === 401 || r.status === 403 || (r.status === 404 && !o.found)) o.refused = r.status;      // a token that cannot see a private repo gets 404
         else if (r.status >= 200 && r.status < 300) o.found = true;
-        return must(r, what);
+        return r;
     };
+    const theirs = async (method, path, body, what) => must(await call(method, path, body), what);
     async function openIssues() {
         if (!issues) issues = must(await self('GET', '/issues?state=open&per_page=100'), 'this repo\'s issues').filter((i) => !i.pull_request);
         return issues;
@@ -147,10 +158,18 @@ function relay() {
         await theirs('POST', '/actions/workflows/' + T.wf + '/dispatches', { ref: 'main', inputs: v ? { version: v } : {} }, 'starting the build');
         say('started the build' + (v ? ' for cluster-render ' + v : '') + ': ' + why);
     }
-    /** the token: refused, or ending within WARN_DAYS: an issue; well again: the issue closed */
+    /** may the token start the build? A start on a branch that is not there: 403 no, 422 yes; nothing starts */
+    async function mayStart() {
+        const r = await call('POST', '/actions/workflows/' + T.wf + '/dispatches', { ref: CHECK_REF });
+        say(r.status === 422 ? 'the token may start the build' : 'the token, asked to start the build on a branch that is not there: GitHub said ' + r.status);
+    }
+    /** the token: refused, not allowed to start the build, or ending within WARN_DAYS: an issue; well again: closed.
+     *  "may not start" is closed only by a start or the check (a look that only read says nothing of it) */
     async function token() {
         if (o.refused) await raise(ISSUE.refused, 'The private repo refused the relay\'s token (' + o.refused + ') at ' + new Date(now()).toISOString() + ', so nothing is being built. ' + RENEW);
         else if (o.found) await clear(ISSUE.refused);
+        if (o.start === true) await clear(ISSUE.noStart);
+        else if (o.start) await raise(ISSUE.noStart, 'The private repo let the relay\'s token read but not start the build (' + o.start + ') at ' + new Date(now()).toISOString() + ', so nothing is being built. The token\'s Actions permission must be "Read and write": github.com > Settings > Developer settings > Personal access tokens > Fine-grained tokens > the token > Edit. Or: ' + RENEW);
         if (o.tokenEnd) {
             const days = (o.tokenEnd - now()) / 86400000;
             if (days < WARN_DAYS) await raise(ISSUE.ending, 'The relay\'s token runs out on ' + new Date(o.tokenEnd).toISOString().slice(0, 10) + '. ' + RENEW);
@@ -238,7 +257,12 @@ function relay() {
             else if (going.length) say('the looks are going');
             else { await next(); say('the looks had stopped: started again'); }
             await alive();
-            if (T && R) { await theirs('GET', '', undefined, 'the private repo').catch(() => null); await token(); }
+            if (T && R) {
+                await theirs('GET', '', undefined, 'the private repo').catch(() => null);
+                if (o.found) await mayStart().catch((e) => say('the check: ' + e.message));
+                say(o.tokenEnd ? 'the token runs out on ' + new Date(o.tokenEnd).toISOString().slice(0, 10) : 'the token: GitHub gave no end date');
+                await token();
+            }
         }
     };
 }
