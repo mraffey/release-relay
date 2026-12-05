@@ -1,0 +1,253 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * relay.js (tools/f40fv-relay) - robertn's releases watched from GitHub itself, every 3 minutes all day, so his new
+ * cluster-render gets our build within minutes whether the owner's Mac is awake or not.
+ *
+ * Why (5 Dec 2026): GitHub's timer ran one of the build job's four timed runs that day, 1 h 43 min late, and his
+ * cluster-render 0.8.25 reached the car with no build of ours. The Mac's watch.js then started the job within 30 s of a
+ * release, but only while the Mac was awake. The owner: "we need to figure out a different solution instead of having my
+ * mac awake constantly".
+ *
+ * It runs in a public repo of the owner's (release-relay): public, because GitHub's runners cost nothing there and an
+ * environment's wait timer works there, so a look waits its 3 minutes without holding a runner. Nothing of the private
+ * repo is in it: which repo, job and folder come from the secret TARGET ("owner/repo job.yml folder"), the token from the
+ * secret RELAY_TOKEN (a fine-grained token of the owner's: that repo's Actions read/write and Contents read, nothing else;
+ * it is sent to that repo's API calls only, this repo's own calls use the run's GITHUB_TOKEN).
+ *  - look.yml: one look, then the next one started; each waits 3 minutes first (environment every-3-minutes);
+ *  - restart.yml: GitHub's timer, twice an hour: starts the looks again if they stopped; a commit a month, as GitHub stops
+ *    a public repo's timers after 60 days without one.
+ * A look goes by GitHub's own records, nothing is kept between looks:
+ *  - his newest cluster-render, its package uploaded, with no build of ours on main: our job started for it, unless a run
+ *    of it began after his release; again 10 minutes after a run that ended without the build, a third time an hour after
+ *    a second; then no more (GitHub emails the owner each failed run);
+ *  - his newest waze-on-cluster released after our job's last run: the job started (it tries our size lift on it);
+ *  - an issue opened in this repo (GitHub emails it) when the token is refused or runs out within 14 days, or when looks
+ *    come less than 100 s apart (the wait timer not holding them): then the looks stop, and restart.yml starts them again;
+ *  - this repo's runs over a day old deleted (a look every 3 minutes would leave about 480 a day).
+ *
+ *   node relay.js look       one look, then the next started (what look.yml runs)
+ *   node relay.js restart    the looks started if none is waiting or running (what restart.yml runs)
+ * Needs GITHUB_REPOSITORY, GITHUB_TOKEN, TARGET, RELAY_TOKEN; GITHUB_API_URL as Actions sets it. Plain Node 8 and up.
+ */
+const http = require('http');
+const https = require('https');
+const url = require('url');
+
+const E = process.env;
+const API = (E.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+const SELF = E.GITHUB_REPOSITORY || '';
+const UP = 'robertnisipeanu/idrive-apps';
+const LOOK = 'look.yml';
+const MIN_GAP_S = 100;                      // looks closer than this: the wait timer is not holding them
+const RETRY_MIN = [10, 60];                 // after a run that ended without the build: the next, minutes after it ended
+const WARN_DAYS = 14;                       // the token's end this close: an issue
+const ALIVE_DAYS = 30;                      // no commit for this long: restart.yml makes one
+const KEEP_H = 24;                          // this repo's runs kept
+const now = () => Number(E.RELAY_NOW || Date.now());
+const PAUSE_MS = Number(E.RELAY_PAUSE_MS || 5000);
+const say = (s) => console.log(s);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const ISSUE = {
+    refused: 'The relay\'s token was refused',
+    ending: 'The relay\'s token runs out soon',
+    fast: 'The looks came too fast and stopped',
+    target: 'The relay\'s TARGET secret is not right'
+};
+const RENEW = 'Make a new one: github.com > Settings > Developer settings > Personal access tokens > Fine-grained ' +
+    'tokens > Generate new token; only the private repo it starts the build in; Repository permissions: Actions ' +
+    'Read and write, Contents Read-only. Then on the Mac: `gh secret set RELAY_TOKEN -R ' + SELF + '` and paste it. ' +
+    'The looks pick it up by themselves.';
+
+function parseTarget(s) {
+    const p = String(s || '').trim().split(/\s+/);
+    if (p.length !== 3 || !/^[\w.-]+\/[\w.-]+$/.test(p[0]) || !/^[\w.-]+\.ya?ml$/.test(p[1]) || !/^[\w./-]+$/.test(p[2])) return null;
+    return { repo: p[0], wf: p[1], dir: p[2].replace(/^\/+|\/+$/g, '') };
+}
+
+/** one call of GitHub's API: { status, headers, body } (body parsed when JSON) */
+function api(method, path, token, body) {
+    return new Promise((resolve, reject) => {
+        const u = new url.URL(API + path);
+        const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
+        const headers = { 'User-Agent': 'release-relay', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+        if (token) headers.Authorization = 'Bearer ' + token;
+        if (data) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = data.length; }
+        const req = (u.protocol === 'http:' ? http : https).request({ method, hostname: u.hostname, port: u.port, path: u.pathname + u.search, headers }, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString('utf8');
+                let json = null;
+                try { json = text ? JSON.parse(text) : null; } catch (e) { /* not JSON */ }
+                resolve({ status: res.statusCode, headers: res.headers, body: json });
+            });
+        });
+        req.setTimeout(20000, () => { req.abort(); reject(new Error(method + ' ' + path.split('?')[0] + ': no answer in 20 s')); });
+        req.on('error', reject);
+        if (data) req.write(data);
+        req.end();
+    });
+}
+function must(r, what) {
+    if (r.status >= 200 && r.status < 300) return r.body;
+    const e = new Error(what + ': GitHub said ' + r.status + (r.body && r.body.message ? ' (' + r.body.message + ')' : ''));
+    e.status = r.status;
+    throw e;
+}
+
+const cmp = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
+/** his newest release of a component whose package is up: { v, at } */
+function newest(releases, name) {
+    let best = null;
+    (releases || []).forEach((r) => {
+        const m = /^([a-z-]+)@(\d+\.\d+\.\d+)$/.exec(r.tag_name || '');
+        if (!m || m[1] !== name || r.draft) return;
+        const pkg = name + '@' + m[2] + '.tgz';
+        if (!(r.assets || []).some((a) => a.name === pkg && a.state === 'uploaded')) return;    // not out until it is up
+        if (!best || cmp(m[2], best.v) > 0) best = { v: m[2], at: Date.parse(r.published_at || r.created_at) };
+    });
+    return best;
+}
+/** "2027-12-05 20:41:12 UTC" (or +0000) as GitHub writes a token's end */
+function tokenEnd(h) {
+    const m = /^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)/.exec(String(h || ''));
+    return m ? Date.parse(m[1] + 'T' + m[2] + 'Z') : null;
+}
+
+function relay() {
+    const G = E.GITHUB_TOKEN, R = E.RELAY_TOKEN;
+    const T = parseTarget(E.TARGET);
+    if (T) [T.repo, T.wf, T.dir].forEach((s) => say('::add-mask::' + s));
+    let issues = null;
+    const self = (method, path, body) => api(method, '/repos/' + SELF + path, G, body);
+    const theirs = async (method, path, body, what) => {
+        const r = await api(method, '/repos/' + T.repo + path, R, body);
+        const end = tokenEnd(r.headers['github-authentication-token-expiration']);
+        if (end !== null) o.tokenEnd = end;
+        if (r.status === 401 || r.status === 403 || (r.status === 404 && !o.found)) o.refused = r.status;      // a token that cannot see a private repo gets 404
+        else if (r.status >= 200 && r.status < 300) o.found = true;
+        return must(r, what);
+    };
+    async function openIssues() {
+        if (!issues) issues = must(await self('GET', '/issues?state=open&per_page=100'), 'this repo\'s issues').filter((i) => !i.pull_request);
+        return issues;
+    }
+    async function raise(title, body) {
+        if ((await openIssues()).some((i) => i.title === title)) return;
+        must(await self('POST', '/issues', { title, body }), 'an issue');
+        say('issue opened: ' + title);
+    }
+    async function clear(title) {
+        const open = (await openIssues()).filter((i) => i.title === title);
+        for (const i of open) { must(await self('PATCH', '/issues/' + i.number, { state: 'closed' }), 'closing an issue'); say('issue closed: ' + title); }
+    }
+    async function start(v, why) {
+        await theirs('POST', '/actions/workflows/' + T.wf + '/dispatches', { ref: 'main', inputs: v ? { version: v } : {} }, 'starting the build');
+        say('started the build' + (v ? ' for cluster-render ' + v : '') + ': ' + why);
+    }
+    /** the token: refused, or ending within WARN_DAYS: an issue; well again: the issue closed */
+    async function token() {
+        if (o.refused) await raise(ISSUE.refused, 'The private repo refused the relay\'s token (' + o.refused + ') at ' + new Date(now()).toISOString() + ', so nothing is being built. ' + RENEW);
+        else if (o.found) await clear(ISSUE.refused);
+        if (o.tokenEnd) {
+            const days = (o.tokenEnd - now()) / 86400000;
+            if (days < WARN_DAYS) await raise(ISSUE.ending, 'The relay\'s token runs out on ' + new Date(o.tokenEnd).toISOString().slice(0, 10) + '. ' + RENEW);
+            else await clear(ISSUE.ending);
+        }
+    }
+
+    async function look() {
+        const rel = must(await api('GET', '/repos/' + UP + '/releases?per_page=50', G), 'his releases');
+        const cr = newest(rel, 'cluster-render'), woc = newest(rel, 'waze-on-cluster');
+        const names = (await theirs('GET', '/contents/' + T.dir + '?ref=main', undefined, 'our builds')).map((f) => f.name);
+        const runs = (await theirs('GET', '/actions/workflows/' + T.wf + '/runs?per_page=20', undefined, 'our build runs')).workflow_runs || [];
+        const said = [];
+        let started = false;
+        if (cr) {
+            if (names.indexOf('cluster-render-' + cr.v + '.json') >= 0) said.push('cluster-render ' + cr.v + ' built');
+            else {
+                const since = runs.filter((r) => Date.parse(r.created_at) >= cr.at);
+                const last = since[0];
+                if (since.some((r) => r.status !== 'completed')) said.push('cluster-render ' + cr.v + ': our build under way');
+                else if (!last) { await start(cr.v, 'his cluster-render ' + cr.v + ' is out with no build of ours'); started = true; }
+                else if (since.length <= RETRY_MIN.length) {
+                    const due = Date.parse(last.updated_at || last.created_at) + RETRY_MIN[since.length - 1] * 60000;
+                    if (now() >= due) { await start(cr.v, 'cluster-render ' + cr.v + ' still without our build after ' + since.length + (since.length === 1 ? ' run' : ' runs') + ': again'); started = true; }
+                    else said.push('cluster-render ' + cr.v + ': trying again at ' + new Date(due).toISOString().slice(11, 16));
+                } else said.push('cluster-render ' + cr.v + ': ' + since.length + ' runs did not build it, no more from here');
+            }
+        }
+        if (woc) {
+            const lastRun = runs.reduce((m, r) => Math.max(m, Date.parse(r.created_at)), 0);
+            if (!started && lastRun < woc.at) await start('', 'his waze-on-cluster ' + woc.v + ' is out: our size lift tried on it');
+            else said.push('waze-on-cluster ' + woc.v + ' tried');
+        }
+        if (said.length) say('look: ' + said.join('; '));
+    }
+    async function next() {
+        for (let i = 1; ; i++) {
+            const r = await self('POST', '/actions/workflows/' + LOOK + '/dispatches', { ref: 'main' }).catch((e) => ({ status: 0, body: { message: e.message } }));
+            if (r.status >= 200 && r.status < 300) return;
+            if (i >= 5) must(r, 'starting the next look');
+            await sleep(PAUSE_MS);
+        }
+    }
+    async function tidy() {
+        const before = new Date(now() - KEEP_H * 3600000).toISOString().replace(/\.\d+Z$/, 'Z');
+        const old = (must(await self('GET', '/actions/runs?status=completed&per_page=30&created=' + encodeURIComponent('<' + before)), 'old runs').workflow_runs || []);
+        for (const r of old) await self('DELETE', '/actions/runs/' + r.id);
+    }
+    async function alive() {
+        const c = must(await self('GET', '/commits?per_page=1'), 'this repo\'s commits')[0];
+        if (c && now() - Date.parse(c.commit.committer.date) < ALIVE_DAYS * 86400000) return;
+        const had = await self('GET', '/contents/.alive');
+        must(await self('PUT', '/contents/.alive', Object.assign({ message: 'alive', content: Buffer.from(new Date(now()).toISOString() + '\n').toString('base64') }, had.status === 200 ? { sha: had.body.sha } : {})), 'the monthly commit');
+        say('a commit, so GitHub keeps this repo\'s timer');
+    }
+
+    const o = {};
+    return {
+        async look() {
+            if (!SELF || !G) throw new Error('GITHUB_REPOSITORY and GITHUB_TOKEN are needed (run in GitHub Actions)');
+            // the last look that ran (one cancelled while it queued never did)
+            const prev = (must(await self('GET', '/actions/workflows/' + LOOK + '/runs?status=completed&per_page=5'), 'the last look').workflow_runs || [])
+                .filter((r) => r.conclusion === 'success' || r.conclusion === 'failure')[0];
+            if (prev && now() - Date.parse(prev.updated_at) < MIN_GAP_S * 1000) {
+                await raise(ISSUE.fast, 'A look started ' + Math.round((now() - Date.parse(prev.updated_at)) / 1000) + ' s after the last one ended, so the environment every-3-minutes did not hold it (its wait timer gone?). The looks stopped; restart.yml starts them again within half an hour, and they stop again while it lasts.');
+                process.exitCode = 1;
+                return;
+            }
+            let failed = null;
+            try {
+                if (!T) { await raise(ISSUE.target, 'TARGET should be "owner/repo job.yml folder" (the private repo, its build job, the folder of its builds).'); throw new Error('TARGET is not set right'); }
+                await clear(ISSUE.target);
+                if (R) await look();
+                else say('look: no RELAY_TOKEN yet (the looks go on, and start building once it is set)');
+            } catch (e) { failed = e; }
+            try { await token(); await clear(ISSUE.fast); } catch (e) { failed = failed || e; }
+            await next();                                   // the looks go on whatever this one met
+            await tidy().catch((e) => say('tidy: ' + e.message));
+            if (failed) { say('look: ' + failed.message); process.exitCode = 1; }
+        },
+        async restart() {
+            if (!SELF || !G) throw new Error('GITHUB_REPOSITORY and GITHUB_TOKEN are needed (run in GitHub Actions)');
+            const going = (must(await self('GET', '/actions/workflows/' + LOOK + '/runs?per_page=10'), 'the looks').workflow_runs || []).filter((r) => r.status !== 'completed');
+            if (!R) say('no RELAY_TOKEN yet: the looks wait for it');
+            else if (going.length) say('the looks are going');
+            else { await next(); say('the looks had stopped: started again'); }
+            await alive();
+            if (T && R) { await theirs('GET', '', undefined, 'the private repo').catch(() => null); await token(); }
+        }
+    };
+}
+
+if (require.main === module) {
+    const mode = process.argv[2];
+    const r = relay();
+    if (mode !== 'look' && mode !== 'restart') { console.error('usage: relay.js look | restart'); process.exit(2); }
+    r[mode]().catch((e) => { console.error(mode + ': ' + e.message); process.exitCode = 1; });
+}
+
+module.exports = { newest, tokenEnd, parseTarget, cmp };

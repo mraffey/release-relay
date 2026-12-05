@@ -1,0 +1,33 @@
+name: look
+
+# One look at robertnisipeanu/idrive-apps's releases (relay.js look), then the next look started. Each look waits
+# 3 minutes first: the environment every-3-minutes has a 3-minute wait timer, during which no runner is held.
+# deployment: false - a look is not a deployment, so none is recorded.
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write      # the next look started, old runs deleted
+  contents: read
+  issues: write       # the token refused or running out, looks too fast: an issue (GitHub emails it)
+
+concurrency:
+  group: look
+  cancel-in-progress: false
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: every-3-minutes
+      deployment: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node relay.js look
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELAY_TOKEN: ${{ secrets.RELAY_TOKEN }}
+          TARGET: ${{ secrets.TARGET }}

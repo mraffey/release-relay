@@ -1,0 +1,28 @@
+name: restart
+
+# Twice an hour on GitHub's timer (which runs late or not at all at times: the looks do not need it): starts the
+# looks again if none is waiting or running, makes a commit when there has been none for 30 days (GitHub stops a
+# public repo's timers after 60 days without one), and checks the token.
+on:
+  schedule:
+    - cron: '11,41 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+
+jobs:
+  restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node relay.js restart
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELAY_TOKEN: ${{ secrets.RELAY_TOKEN }}
+          TARGET: ${{ secrets.TARGET }}
