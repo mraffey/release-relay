@@ -18,12 +18,13 @@ concurrency:
 jobs:
   look:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20      # seconds, but for an outage: the next look is tried for 9 minutes
     environment:
       name: every-3-minutes
       deployment: false
     steps:
       - uses: actions/checkout@v4
+        id: files
         with:
           persist-credentials: false
       - run: node relay.js look
@@ -31,3 +32,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           RELAY_TOKEN: ${{ secrets.RELAY_TOKEN }}
           TARGET: ${{ secrets.TARGET }}
+      # GitHub did not give the files: the next look all the same
+      - if: failure() && steps.files.outcome == 'failure'
+        run: >-
+          curl -sSf --retry 8 --retry-delay 30 --retry-all-errors -X POST
+          -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" -d '{"ref":"main"}'
+          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/look.yml/dispatches"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

@@ -1,11 +1,11 @@
 name: restart
 
-# Twice an hour on GitHub's timer (which runs late or not at all at times: the looks do not need it): starts the
-# looks again if none is waiting or running, makes a commit when there has been none for 30 days (GitHub stops a
-# public repo's timers after 60 days without one), and checks the token.
+# Every 10 minutes on GitHub's timer, which really runs a few times a day (the looks and the guard do not need it):
+# starts those again if they stopped, makes a commit when there has been none for 30 days (GitHub stops a public repo's
+# timers after 60 days without one), and checks the token.
 on:
   schedule:
-    - cron: '11,41 * * * *'
+    - cron: '4,14,24,34,44,54 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ permissions:
 jobs:
   restart:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:

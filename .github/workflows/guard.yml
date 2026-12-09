@@ -1,0 +1,33 @@
+name: guard
+
+# The looks started again if they stopped (relay.js guard), then the next guard started. Each waits 30 minutes first:
+# the environment every-30-minutes has a 30-minute wait timer, during which no runner is held. The looks start this
+# again if it stopped, so either one brings the other back.
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write      # the looks and the next guard started, a lost run cancelled
+  contents: read
+  issues: write       # the looks not running for hours, though started again: an issue (GitHub emails it)
+
+concurrency:
+  group: guard
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: every-30-minutes
+      deployment: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node relay.js guard
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELAY_TOKEN: ${{ secrets.RELAY_TOKEN }}
+          TARGET: ${{ secrets.TARGET }}

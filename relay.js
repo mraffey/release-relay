@@ -15,22 +15,31 @@
  * secret RELAY_TOKEN (a fine-grained token of the owner's: that repo's Actions read/write and Contents read, nothing else;
  * it is sent to that repo's API calls only, this repo's own calls use the run's GITHUB_TOKEN).
  *  - look.yml: one look, then the next one started; each waits 3 minutes first (environment every-3-minutes);
- *  - restart.yml: GitHub's timer, twice an hour: starts the looks again if they stopped; a commit a month, as GitHub stops
- *    a public repo's timers after 60 days without one; and asks whether the token may still start the build: a start on
- *    a branch that is not there, which GitHub answers 403 without the permission and 422 (no such branch) with it,
- *    starting nothing either way (both tried on GitHub, 5 Dec 2026).
+ *  - guard.yml: one guard, then the next one started; each waits 30 minutes first (environment every-30-minutes): the
+ *    looks started again if they stopped. The looks start the guards again if those stopped: each brings the other back;
+ *  - restart.yml: GitHub's timer, every 10 minutes on paper (asked twice an hour, it ran about twice a day, 7-9 Dec
+ *    2026): both started again if they stopped; a commit a month, as GitHub stops a public repo's timers after 60 days
+ *    without one; and asks whether the token may still start the build: a start on a branch that is not there, which
+ *    GitHub answers 403 without the permission and 422 (no such branch) with it, starting nothing either way (both
+ *    tried on GitHub, 5 Dec 2026).
+ * The owner's Mac, while it is on, looks every 30 minutes and starts restart.yml when no look has been made for 30.
+ *
+ * Stopped: no run waiting or running, but for those made longer ago than LOST_MIN, which are lost. GitHub's outage of
+ * 7 Dec 2026 left a look "queued" for good, which it would not cancel either; restart.yml took it as going, and nothing
+ * looked at his releases for two days. The owner, 9 Dec: "do that so it doesn't happen again".
  * A look goes by GitHub's own records, nothing is kept between looks:
  *  - his newest cluster-render, its package uploaded, with no build of ours on main: our job started for it, unless a run
  *    of it began after his release; again 10 minutes after a run that ended without the build, a third time an hour after
  *    a second; then no more (GitHub emails the owner each failed run);
  *  - his newest waze-on-cluster released after our job's last run: the job started (it tries our size lift on it);
  *  - an issue opened in this repo (GitHub emails it) when the token is refused, may not start the build or runs out
- *    within 14 days, or when looks come less than 100 s apart (the wait timer not holding them): then the looks stop, and
- *    restart.yml starts them again;
+ *    within 14 days, when the looks have not run for 6 hours though started again, or when they come less than 100 s
+ *    apart (the wait timer not holding them): then the looks stop, and are started again as above;
  *  - this repo's runs over a day old deleted (a look every 3 minutes would leave about 480 a day).
  *
  *   node relay.js look       one look, then the next started (what look.yml runs)
- *   node relay.js restart    the looks started if none is waiting or running (what restart.yml runs)
+ *   node relay.js guard      the looks started again if they stopped, then the next guard (what guard.yml runs)
+ *   node relay.js restart    the looks and the guards started again if they stopped (what restart.yml runs)
  * Needs GITHUB_REPOSITORY, GITHUB_TOKEN, TARGET, RELAY_TOKEN; GITHUB_API_URL as Actions sets it. Plain Node 8 and up.
  */
 const http = require('http');
@@ -41,8 +50,11 @@ const E = process.env;
 const API = (E.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
 const SELF = E.GITHUB_REPOSITORY || '';
 const UP = 'robertnisipeanu/idrive-apps';
-const LOOK = 'look.yml';
-const MIN_GAP_S = 100;                      // looks closer than this: the wait timer is not holding them
+const LOOK = 'look.yml', GUARD = 'guard.yml';
+const MIN_GAP_S = { 'look.yml': 100, 'guard.yml': 600 };    // runs closer than this: the wait timer is not holding them
+const LOST_MIN = { 'look.yml': 30, 'guard.yml': 90, build: 180 };  // made longer ago and not over: lost (4, 31, 6 to 150 min)
+const HELP_H = 6;                           // no look run for this long, though started again: an issue
+const NEXT_TRIES = 13;                      // the next look, GitHub not taking it: tries, over about 9 minutes
 const RETRY_MIN = [10, 60];                 // after a run that ended without the build: the next, minutes after it ended
 const WARN_DAYS = 14;                       // the token's end this close: an issue
 const ALIVE_DAYS = 30;                      // no commit for this long: restart.yml makes one
@@ -58,6 +70,7 @@ const ISSUE = {
     noStart: 'The relay\'s token may not start the build',
     ending: 'The relay\'s token runs out soon',
     fast: 'The looks came too fast and stopped',
+    stopped: 'The looks do not run',
     target: 'The relay\'s TARGET secret is not right'
 };
 const RENEW = 'Make a new one: github.com > Settings > Developer settings > Personal access tokens > Fine-grained ' +
@@ -184,12 +197,13 @@ function relay() {
         const runs = (await theirs('GET', '/actions/workflows/' + T.wf + '/runs?per_page=20', undefined, 'our build runs')).workflow_runs || [];
         const said = [];
         let started = false;
+        const lost = (r) => r.status !== 'completed' && now() - Date.parse(r.created_at) >= LOST_MIN.build * 60000;
         if (cr) {
             if (names.indexOf('cluster-render-' + cr.v + '.json') >= 0) said.push('cluster-render ' + cr.v + ' built');
             else {
                 const since = runs.filter((r) => Date.parse(r.created_at) >= cr.at);
                 const last = since[0];
-                if (since.some((r) => r.status !== 'completed')) said.push('cluster-render ' + cr.v + ': our build under way');
+                if (since.some((r) => r.status !== 'completed' && !lost(r))) said.push('cluster-render ' + cr.v + ': our build under way');
                 else if (!last) { await start(cr.v, 'his cluster-render ' + cr.v + ' is out with no build of ours'); started = true; }
                 else if (since.length <= RETRY_MIN.length) {
                     const due = Date.parse(last.updated_at || last.created_at) + RETRY_MIN[since.length - 1] * 60000;
@@ -199,18 +213,54 @@ function relay() {
             }
         }
         if (woc) {
-            const lastRun = runs.reduce((m, r) => Math.max(m, Date.parse(r.created_at)), 0);
+            const lastRun = runs.filter((r) => !lost(r)).reduce((m, r) => Math.max(m, Date.parse(r.created_at)), 0);
             if (!started && lastRun < woc.at) await start('', 'his waze-on-cluster ' + woc.v + ' is out: our size lift tried on it');
             else said.push('waze-on-cluster ' + woc.v + ' tried');
         }
         if (said.length) say('look: ' + said.join('; '));
     }
-    async function next() {
+    /** a run of look.yml or guard.yml started; GitHub not taking it: again after 5, 10, 20, 40, 60, 60 ... s */
+    async function next(wf, tries) {
         for (let i = 1; ; i++) {
-            const r = await self('POST', '/actions/workflows/' + LOOK + '/dispatches', { ref: 'main' }).catch((e) => ({ status: 0, body: { message: e.message } }));
+            const r = await self('POST', '/actions/workflows/' + wf + '/dispatches', { ref: 'main' }).catch((e) => ({ status: 0, body: { message: e.message } }));
             if (r.status >= 200 && r.status < 300) return;
-            if (i >= 5) must(r, 'starting the next look');
-            await sleep(PAUSE_MS);
+            if (i >= (tries || NEXT_TRIES)) must(r, 'starting ' + wf);
+            await sleep(PAUSE_MS * Math.min(12, Math.pow(2, i - 1)));
+        }
+    }
+    /** seconds since a run of it last ended (one cancelled while it queued never ran); GitHub not saying: NaN, neither near nor far */
+    async function sinceLast(wf, n) {
+        try {
+            const prev = (must(await self('GET', '/actions/workflows/' + wf + '/runs?status=completed&per_page=' + (n || 5)), 'the last run of ' + wf).workflow_runs || [])
+                .filter((r) => r.conclusion === 'success' || r.conclusion === 'failure')[0];
+            return prev ? (now() - Date.parse(prev.updated_at)) / 1000 : Infinity;
+        } catch (e) { say(e.message); return NaN; }
+    }
+    /** look.yml or guard.yml started again if it stopped: null when it is going, else { runs, lost } as they were */
+    async function keep(wf, tries) {
+        const runs = must(await self('GET', '/actions/workflows/' + wf + '/runs?per_page=10'), 'the runs of ' + wf).workflow_runs || [];
+        const old = (r) => now() - Date.parse(r.created_at) >= LOST_MIN[wf] * 60000;
+        const open = runs.filter((r) => r.status !== 'completed'), lost = open.filter(old);
+        if (open.length > lost.length) return null;
+        // a lost one cancelled if GitHub lets it be (it would hold up the next of its group): one it never queued it does not
+        for (const r of lost) {
+            for (const how of ['cancel', 'force-cancel']) {
+                const a = await self('POST', '/actions/runs/' + r.id + '/' + how).catch(() => ({ status: 0 }));
+                if (a.status >= 200 && a.status < 300) break;
+            }
+        }
+        await next(wf, tries);
+        return { runs, lost, old };
+    }
+    /** the looks kept going. None run for HELP_H hours, though one was started since: an issue, till a look runs */
+    async function keepLooks() {
+        if (!R) return say('no RELAY_TOKEN yet: the looks wait for it');
+        const was = await keep(LOOK, 5);
+        if (!was) return say('the looks are going');
+        say('the looks had stopped' + (was.lost.length ? ' (' + was.lost.length + ' made and never run)' : '') + ': started again');
+        const ago = await sinceLast(LOOK, 50), at = now() - ago * 1000;
+        if (ago > HELP_H * 3600 && was.runs.some((r) => was.old(r) && Date.parse(r.created_at) > at)) {
+            await raise(ISSUE.stopped, 'The last look that ran ended ' + (isFinite(ago) ? 'at ' + new Date(at).toISOString() : 'long ago') + '. They have been started again since, and none has run, so robertn\'s new releases wait for the build job\'s own timer (every 6 hours). Most likely GitHub itself has trouble: https://www.githubstatus.com. They are started again every half hour, and this closes by itself once one runs.');
         }
     }
     async function tidy() {
@@ -230,11 +280,9 @@ function relay() {
     return {
         async look() {
             if (!SELF || !G) throw new Error('GITHUB_REPOSITORY and GITHUB_TOKEN are needed (run in GitHub Actions)');
-            // the last look that ran (one cancelled while it queued never did)
-            const prev = (must(await self('GET', '/actions/workflows/' + LOOK + '/runs?status=completed&per_page=5'), 'the last look').workflow_runs || [])
-                .filter((r) => r.conclusion === 'success' || r.conclusion === 'failure')[0];
-            if (prev && now() - Date.parse(prev.updated_at) < MIN_GAP_S * 1000) {
-                await raise(ISSUE.fast, 'A look started ' + Math.round((now() - Date.parse(prev.updated_at)) / 1000) + ' s after the last one ended, so the environment every-3-minutes did not hold it (its wait timer gone?). The looks stopped; restart.yml starts them again within half an hour, and they stop again while it lasts.');
+            const gap = await sinceLast(LOOK);
+            if (gap < MIN_GAP_S[LOOK]) {
+                await raise(ISSUE.fast, 'A look started ' + Math.round(gap) + ' s after the last one ended, so the environment every-3-minutes did not hold it (its wait timer gone?). The looks stopped; the guard starts them again within half an hour, and they stop again while it lasts.');
                 process.exitCode = 1;
                 return;
             }
@@ -245,17 +293,30 @@ function relay() {
                 if (R) await look();
                 else say('look: no RELAY_TOKEN yet (the looks go on, and start building once it is set)');
             } catch (e) { failed = e; }
-            try { await token(); await clear(ISSUE.fast); } catch (e) { failed = failed || e; }
-            await next();                                   // the looks go on whatever this one met
+            try { await token(); await clear(ISSUE.fast); await clear(ISSUE.stopped); } catch (e) { failed = failed || e; }
+            await next(LOOK);                               // the looks go on whatever this one met
+            if (R) await keep(GUARD, 1).then((was) => { if (was) say('the guard was not going: started'); }).catch((e) => say('the guard: ' + e.message));
             await tidy().catch((e) => say('tidy: ' + e.message));
             if (failed) { say('look: ' + failed.message); process.exitCode = 1; }
         },
+        async guard() {
+            if (!SELF || !G) throw new Error('GITHUB_REPOSITORY and GITHUB_TOKEN are needed (run in GitHub Actions)');
+            const gap = await sinceLast(GUARD);
+            if (gap < MIN_GAP_S[GUARD]) {                   // no next one: the looks start it again
+                say('a guard ' + Math.round(gap) + ' s after the last one: the environment every-30-minutes did not hold it');
+                process.exitCode = 1;
+                return;
+            }
+            let failed = null;
+            await keepLooks().catch((e) => { failed = e; });
+            await next(GUARD);                              // the guards go on whatever this one met
+            if (failed) throw failed;
+        },
         async restart() {
             if (!SELF || !G) throw new Error('GITHUB_REPOSITORY and GITHUB_TOKEN are needed (run in GitHub Actions)');
-            const going = (must(await self('GET', '/actions/workflows/' + LOOK + '/runs?per_page=10'), 'the looks').workflow_runs || []).filter((r) => r.status !== 'completed');
-            if (!R) say('no RELAY_TOKEN yet: the looks wait for it');
-            else if (going.length) say('the looks are going');
-            else { await next(); say('the looks had stopped: started again'); }
+            let failed = null;
+            await keepLooks().catch((e) => { failed = e; });
+            if (R) await keep(GUARD, 2).then((was) => say(was ? 'the guard had stopped: started again' : 'the guard is going')).catch((e) => { failed = failed || e; });
             await alive();
             if (T && R) {
                 await theirs('GET', '', undefined, 'the private repo').catch(() => null);
@@ -263,6 +324,7 @@ function relay() {
                 say(o.tokenEnd ? 'the token runs out on ' + new Date(o.tokenEnd).toISOString().slice(0, 10) : 'the token: GitHub gave no end date');
                 await token();
             }
+            if (failed) throw failed;
         }
     };
 }
@@ -270,7 +332,7 @@ function relay() {
 if (require.main === module) {
     const mode = process.argv[2];
     const r = relay();
-    if (mode !== 'look' && mode !== 'restart') { console.error('usage: relay.js look | restart'); process.exit(2); }
+    if (['look', 'guard', 'restart'].indexOf(mode) < 0) { console.error('usage: relay.js look | guard | restart'); process.exit(2); }
     r[mode]().catch((e) => { console.error(mode + ': ' + e.message); process.exitCode = 1; });
 }
 
